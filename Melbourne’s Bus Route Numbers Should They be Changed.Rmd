@@ -1,0 +1,284 @@
+---
+title: "Are easy to remember numbers privileged in our bus network"
+output: html_document
+date: "2026-07-04"
+---
+
+# Setup
+
+## Clean the global environment
+
+```{r}
+keep <- c("gtfs_bus") # Specify large objects not to remove on a rerun
+rm(list = setdiff(ls(), keep))
+```
+
+## Load Libraries
+
+```{r}
+library(data.table) # install.packages("data.table")
+library(ggplot2) # install.packages("ggplot2")
+library(gtfstools) # install.packages("gtfstools")
+library(jsonlite) # install.packages("jsonlite")
+library(vicgtfstools)
+# install.packages("devtools")
+# devtools::install_github("adambain014/vicgtfstools")
+```
+
+# Question
+
+Our bus network uses three-digit numbers to distinguish routes. In systems around the world such as Hamburg, important numbers are suggestive of frequency. Is this true in Melbourne?
+
+## Independent Variable
+
+Which three digit numbers are important?
+
+```{r}
+three_digits <- data.table(number = c(seq(100, 999)))
+```
+
+We know that patterns are the key to memory, so sequences with the most vivid patterns are most memorable.
+
+### Most memorable:
+
+Hundreds - eg. 300
+
+```{r}
+three_digits[, hundred := grepl("00$", number)]
+```
+
+Triples - eg. 777
+
+```{r}
+three_digits[, triple := grepl("^([0-9])\\1\\1$", number)]
+```
+
+### Somewhat memorable
+
+Tens - eg. 540
+
+```{r}
+three_digits[, ten := grepl("0$", number)]
+```
+
+Middle Zeros - eg. 801
+
+```{r}
+three_digits[, middle_zero := grepl("^.[0].$", number)]
+```
+
+### A bit memorable
+
+Fives - eg. 265
+
+```{r}
+three_digits[, five := grepl("5$", number)]
+```
+
+Consecutive - eg. 456
+
+```{r}
+three_digits[, consecutive := grepl("^(123|234|345|456|567|678|789)$", number)]
+```
+
+### Turning it into a score
+
+3 - hundreds and triples<br>2 - tens and middle zeros<br>1 - fives and consecutives<br>0 - all else
+
+```{r}
+three_digits[,                      memorability := 0]
+three_digits[five    | consecutive, memorability := 1]
+three_digits[ten     | middle_zero, memorability := 2]
+three_digits[hundred | triple,      memorability := 3]
+```
+
+Visualise:
+
+```{r}
+three_digits[, hundreds_digit := number %/% 100]
+three_digits[, last_two := number %% 100]
+
+ggplot(three_digits, aes(x = last_two, y = factor(hundreds_digit), fill = factor(memorability))) +
+  geom_tile(color = "white", linewidth = 0.1) +
+  scale_fill_manual(
+    values = c("0" = "grey90", "1" = "#a6d0e4", "2" = "#4a90c4", "3" = "#08306b"),
+    name = "Memorability"
+  ) +
+  scale_x_continuous(breaks = seq(0, 90, 10)) +
+  labs(x = "Last two digits", y = "Hundreds digit", title = "Memorability of Three-digit Numbers") +
+  theme_minimal()
+
+ggsave("memorability of three-digit numbers.png", plot = get_last_plot(), width = 8, height = 4, dpi = 200)
+```
+
+## Dependent Variable
+
+Which routes have the highest frequency? <br>
+How to measure this is not so straightforward. I will measure the average wait time until next service from a 6am to midnight window over a week for each stop along each route.
+
+First though, we should initialise the GTFS schedule - our data source for this analysis
+```{r}
+# Download the latest vic gtfs feed
+if(!dir.exists("gtfs")){
+  download_latest_vic_gtfs("gtfs")
+}
+
+# Open the bus GTFS
+if(!exists("gtfs_bus")){
+  gtfs_bus <- open_vic_gtfs("gtfs", "Metro_Bus")
+  gtfs_bus <- vicgtfstools::tag_myki_bus(gtfs_bus)
+}
+```
+
+Before jumping into it - lets check which route numbers we have:
+```{r}
+route_numbers <- gtfs_bus$routes[region == "Melbourne"
+                                 ][grepl("^[0-9]{3}$", route_short_name)
+                                   ]$route_short_name |> 
+                                    unique()
+
+three_digits[, in_melbourne := number %in% route_numbers]
+
+cat(length(route_numbers), "Routes\n")
+cat("or", round(100 * length(route_numbers) / dim(three_digits)[1], 2), "% of three digit numbers.")
+
+ggplot(three_digits, aes(x = last_two, y = factor(hundreds_digit), fill = in_melbourne)) +
+  geom_tile(color = "white", linewidth = 0.1) +
+  scale_fill_manual(
+    values = c("TRUE" = "#484", "FALSE" = "grey90"),
+    name = "In Melbourne"
+  ) +
+  scale_x_continuous(breaks = seq(0, 90, 10)) +
+  labs(x = "Last two digits", y = "Hundreds digit", title = "Is This Three-digit Number a Melbourne Bus Route?") +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+ggsave("ismelbourne.png", plot = get_last_plot(), width = 6, height = 4, dpi = 200)
+```
+
+I will use data generated from the process behind my frequency finder (https://ptmapmelb.com/frequencyfinder/)
+
+```{r}
+frequency_finder_raw <- read_json("summary.json")
+
+freq_long <- suppressWarnings(rbindlist(
+  lapply(names(frequency_finder_raw), function(rn) {
+    x <- frequency_finder_raw[[rn]]
+    dt <- rbindlist(x$frequency_summary)
+    dt[, route_number := rn]
+    dt
+  }), fill = TRUE)
+)
+
+# melt periods into long so dcast can spread day x period combos
+freq_long_melted <- melt(
+  freq_long,
+  id.vars = c("route_number", "day"),
+  measure.vars = c("morning", "daytime", "evening"),
+  variable.name = "period",
+  value.name = "freq"
+)
+
+freq_long_melted[, freq := as.numeric(freq)]
+# Kill trams
+freq_long_melted <- freq_long_melted[
+  , route_number := as.integer(route_number)][route_number > 110]
+
+# Widen — one row per route, 9 columns named e.g. Monday_morning
+frequency_finder_refined <- dcast(
+  freq_long_melted,
+  route_number ~ day + period,
+  value.var = "freq"
+)
+```
+
+And a visulaisation of the frequency based on the ptmapmelb colours
+
+```{r}
+# Join frequency data onto the three_digits grid
+three_digits <- frequency_finder_refined[three_digits, on = c("route_number" = "number")]
+
+# Bucket into standard headway bands (values are in minutes)
+band_breaks  <- c(-Inf, 11, 16, 21, 31, 61, Inf)
+band_labels  <- c("every 1 - 10 min", "every 11 - 15 min", "every 16 - 20 min",
+                   "every 21 - 30 min", "every 31 - 60 min", "< every 60 min")
+
+three_digits[
+  , freq_band := cut(Monday_daytime, breaks = band_breaks,
+                      labels = band_labels, right = TRUE)
+]
+
+three_digits[
+  route_number %chin% route_numbers & is.na(freq_band),
+  freq_band := "< every 60 min"
+]
+
+# First colour scheme, in order from least frequent to most frequent
+band_colours <- c(
+  "< every 60 min" = "#8d6f32",
+  "every 31 - 60 min"   = "#5d9a9d",
+  "every 21 - 30 min"   = "#2c8ab8",
+  "every 16 - 20 min"   = "#642d91",
+  "every 11 - 15 min"   = "#a62624",
+  "every 1 - 10 min"   = "#671415"
+)
+
+ggplot(three_digits, aes(x = last_two, y = factor(hundreds_digit), fill = freq_band)) +
+  geom_tile(color = "white", linewidth = 0.1) +
+  scale_fill_manual(
+    values = band_colours,
+    name = "Weekday Midday\nFrequency",
+    na.value = "grey90"
+  ) +
+  scale_x_continuous(breaks = seq(0, 90, 10)) +
+  labs(x = "Last two digits", y = "Hundreds digit",
+       title = "Melbourne Three-digit Bus Routes By Weekday Midday Frequency") +
+  theme_minimal()
+
+ggsave("numbers_by_frequency.png", plot = get_last_plot(), width = 8, height = 4, dpi = 200)
+```
+
+### Analysis
+Run an ANOVA test
+```{r}
+three_digits[, memorability := as.factor(memorability)]
+model <- aov(Monday_daytime ~ memorability, data = three_digits)
+summary(model)
+
+# How significant
+sum_sq_effect <- 9138
+sum_sq_total <- 9138 + 99890
+eta_sq <- sum_sq_effect / sum_sq_total
+eta_sq
+
+# Assumption check
+plot(model, which = 1)
+plot(model, which = 2)
+
+# Which pairings are actually different
+TukeyHSD(model)
+```
+
+The only significant difference was between group 0 and 2. This is almost certainly due to sample size. However it does suggest at least some positive correlation.
+
+
+And visualize this in a box plot:
+
+```{r}
+ggplot(three_digits, aes(x = factor(memorability), y = Monday_daytime, fill = factor(memorability))) +
+  geom_boxplot(outlier.shape = NA, alpha = 0.7) +
+  geom_jitter(width = 0.05, alpha = 0.4, size = 1.5) +
+  scale_x_discrete(labels = c("0", "1\n(Fives & Consecutives)", "2\n(Tens & Middle Zeros)", "3\n(Hundreds, Triples)"))+
+  labs(
+    x = "Memorability Score",
+    y = "Average Weekday Midday Wait Time (min)",
+    title = "Route Frequency by Memorability Score"
+  ) +
+  scale_y_continuous(limits = c(0, 81)) +
+  theme_minimal() +
+  theme(legend.position = "none") +
+  theme(axis.text.x = element_text(size = 10))
+
+ggsave("memorability_freqeuncy_bp.png", plot = get_last_plot(), width = 8, height = 6, dpi = 300)
+
+```
